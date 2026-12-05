@@ -2,6 +2,7 @@
 """Build auditable PowerPC32 fixtures and native differential-check libraries."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,13 @@ MODELS = ("ram", "read_to_clear")
 VARIANTS = ("original", "equivalent", "second_read", "xor1")
 STATE_ADDRESS = 0x10030000
 OUTPUT_ADDRESS = 0x1003F000
+
+
+@dataclass(frozen=True)
+class _StackAddress:
+    """An offset from the entry stack pointer, not a concrete data address."""
+
+    offset: int
 
 
 def digest(path):
@@ -48,17 +56,48 @@ def symbols(nm, binary):
 
 
 def inspect_accesses(disassembly, entry="audit_entry"):
-    """Track literal address construction in these straight-line PPC32 fixtures.
+    """Check the narrowly supported, straight-line PPC32 fixture instructions.
 
-    This is an instruction-shape check, not a general PowerPC emulator. Reject
-    unexpected control flow and require exactly two resolved state loads and
-    one output store. Preserve the complete disassembly for manual inspection.
+    Every memory operand must resolve to a declared data word or a word wholly
+    inside one allocated stack frame. The abstract entry stack is separate from
+    the two absolute data words. A frame starts with ``stwu r1,-N(r1)`` (positive
+    N, 16-byte alignment, signed D-form displacement); ``mr``/``addi`` aliases
+    and known values spilled to its slots are tracked. The entry stack pointer
+    must be restored before return. Caller-frame accesses, unresolved pointers,
+    other absolute addresses, and unmodeled instructions are rejected.
+
+    This is a fixture-shape check, not a general PowerPC emulator. Preserve the
+    complete disassembly for manual inspection.
     """
-    registers = {}
+    registers = {"r1": _StackAddress(0)}
+    stack_low = None
+    stack_active = False
+    stack_slots = {}
     events = []
     active = False
     instructions = 0
     returned = False
+
+    def register(name):
+        match = re.fullmatch(r"r?([0-9]|[12][0-9]|3[01])", name)
+        if not match:
+            raise ValueError(f"Unrecognized general-purpose register: {name}")
+        return "r" + match.group(1)
+
+    def set_register(name, value, line):
+        nonlocal stack_active
+        if name == "r1":
+            if value == _StackAddress(0):
+                stack_active = False
+            elif stack_low is not None and value == _StackAddress(stack_low):
+                stack_active = True
+            else:
+                raise ValueError(f"Unsupported stack pointer change: {line}")
+        if value is None:
+            registers.pop(name, None)
+        else:
+            registers[name] = value
+
     for line in disassembly.splitlines():
         label = re.match(r"^[0-9a-fA-F]+ <([^>]+)>:$", line.strip())
         if label:
@@ -70,11 +109,15 @@ def inspect_accesses(disassembly, entry="audit_entry"):
             continue
         match = re.match(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+){4}\s*(\S+)\s*(.*)$", line)
         if not match:
+            if line.strip():
+                raise ValueError(f"Unrecognized disassembly line in fixture: {line}")
             continue
         pc, op, operands = match.groups()
         args = [x.strip() for x in operands.split("#", 1)[0].split(",")]
         instructions += 1
         if op == "blr":
+            if registers.get("r1") != _StackAddress(0) or stack_active:
+                raise ValueError(f"Unrestored stack pointer at return: {line}")
             returned = True
             break
         if op.startswith("b") and op not in ("bctrl",):
@@ -83,56 +126,95 @@ def inspect_accesses(disassembly, entry="audit_entry"):
             raise ValueError(f"Unexpected call in straight-line fixture: {line}")
         if op in ("nop", "mflr", "mtlr", "mtctr"):
             if op == "mflr":
-                registers.pop(args[0], None)
+                set_register(register(args[0]), None, line)
             continue
         if op in ("lis", "li"):
-            registers[args[0]] = (int(args[1], 0) << (16 if op == "lis" else 0)) & 0xFFFFFFFF
+            value = (int(args[1], 0) << (16 if op == "lis" else 0)) & 0xFFFFFFFF
+            set_register(register(args[0]), value, line)
             continue
         if op in ("addi", "addis", "ori", "oris"):
             rd, ra, immediate = args
-            value = 0 if ra in ("0", "r0") and op.startswith("add") else registers.get(ra)
+            rd, ra = register(rd), register(ra)
+            value = 0 if ra == "r0" and op.startswith("add") else registers.get(ra)
+            imm = int(immediate, 0) << (16 if op in ("addis", "oris") else 0)
             if value is None:
-                registers.pop(rd, None)
+                result = None
+            elif isinstance(value, _StackAddress):
+                # Bitwise changes to an unknown absolute SP cannot establish a
+                # new stack offset; adding a literal offset can.
+                result = (_StackAddress(value.offset + imm) if op.startswith("add")
+                          else value if imm == 0 else None)
             else:
-                imm = int(immediate, 0) << (16 if op in ("addis", "oris") else 0)
-                registers[rd] = ((value | imm) if op.startswith("or") else value + imm) & 0xFFFFFFFF
+                result = ((value | imm) if op.startswith("or") else value + imm) & 0xFFFFFFFF
+            set_register(rd, result, line)
             continue
         if op == "mr":
-            if args[1] in registers:
-                registers[args[0]] = registers[args[1]]
-            else:
-                registers.pop(args[0], None)
+            set_register(register(args[0]), registers.get(register(args[1])), line)
+            continue
+        if op in ("xori", "xoris"):
+            rd, ra, immediate = args
+            value = registers.get(register(ra))
+            imm = int(immediate, 0) << (16 if op == "xoris" else 0)
+            result = ((value ^ imm) & 0xFFFFFFFF if isinstance(value, int)
+                      else value if imm == 0 else None)
+            set_register(register(rd), result, line)
             continue
         if op in ("lwz", "stw", "stwu"):
             address = re.fullmatch(r"(-?(?:0x[0-9a-fA-F]+|[0-9]+))\((r?[0-9]+)\)", args[1])
             if not address:
                 raise ValueError(f"Unrecognized load/store address: {line}")
             displacement, base = address.groups()
-            if op == "stwu" and base in ("0", "r0"):
+            displacement = int(displacement, 0)
+            base = register(base)
+            source_or_destination = register(args[0])
+            if op == "stwu" and base == "r0":
                 raise ValueError(f"Invalid zero-base update instruction: {line}")
-            value = 0 if base in ("0", "r0") else registers.get(base)
-            absolute = None if value is None else (value + int(displacement, 0)) & 0xFFFFFFFF
-            if absolute in (STATE_ADDRESS, OUTPUT_ADDRESS):
+            value = 0 if base == "r0" else registers.get(base)
+            if value is None:
+                raise ValueError(f"Unresolved memory address: {line}")
+            effective = (_StackAddress(value.offset + displacement) if isinstance(value, _StackAddress)
+                         else (value + displacement) & 0xFFFFFFFF)
+            if op == "stwu" and base == "r1" and value == _StackAddress(0):
+                if (source_or_destination != "r1" or stack_low is not None
+                        or not -32768 <= displacement <= -16 or displacement % 16):
+                    raise ValueError(f"Unsupported stack frame allocation: {line}")
+                stack_low = displacement
+                stack_active = True
+            if isinstance(effective, _StackAddress):
+                offset = effective.offset
+                if not stack_active or stack_low is None or not stack_low <= offset <= -4:
+                    raise ValueError(f"Stack access outside allocated frame: {line}")
+                if offset % 4:
+                    raise ValueError(f"Unaligned stack access: {line}")
+                if op == "lwz":
+                    loaded = stack_slots.get(offset)
+                else:
+                    # Capture the old source value before an update-form store
+                    # changes its base (including the stack back chain).
+                    stack_slots[offset] = registers.get(source_or_destination)
+            else:
+                if effective not in (STATE_ADDRESS, OUTPUT_ADDRESS):
+                    raise ValueError(f"Unexpected absolute memory address 0x{effective:08x}: {line}")
                 events.append({"pc": int(pc, 16), "instruction": op,
-                               "address": absolute, "width_bits": 32})
+                               "address": effective, "width_bits": 32})
+                loaded = None
             if op == "lwz":
-                registers.pop(args[0], None)
+                set_register(source_or_destination, loaded, line)
             if op == "stwu":
-                registers.pop(base, None)
+                set_register(base, effective, line)
             continue
-        # Other arithmetic can invalidate a tracked constant, but cannot create
-        # a new known address. No branch or memory instruction may be ignored.
+        # A mnemonic prefix alone does not identify every memory effect (e.g.
+        # dcbz). Fail closed outside the supported instruction set.
         if op.startswith(("l", "st")):
             raise ValueError(f"Unrecognized memory instruction: {line}")
-        if args and re.fullmatch(r"r?[0-9]+", args[0]):
-            registers.pop(args[0], None)
+        raise ValueError(f"Unrecognized instruction in fixture: {line}")
     loads = [e for e in events if e["instruction"] == "lwz" and e["address"] == STATE_ADDRESS]
     writes = [e for e in events if e["instruction"] in ("stw", "stwu") and e["address"] == OUTPUT_ADDRESS]
     if not returned or len(loads) != 2 or len(writes) != 1 or not all(e["pc"] < writes[0]["pc"] for e in loads):
         raise ValueError(f"Expected two state loads before one output store; observed {events!r}")
     return {"entry": entry, "instructions_checked": instructions,
             "state_loads": len(loads), "output_stores": len(writes), "accesses": events,
-            "method": "straight-line constant-address instruction check"}
+            "method": "straight-line constant-address and bounded-stack instruction check"}
 
 
 def build(output, cc, objdump, nm, readelf, host_cc):

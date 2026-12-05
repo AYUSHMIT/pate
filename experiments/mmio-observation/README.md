@@ -9,7 +9,7 @@ Python transition model, native compiled C execution, and the exact PowerPC32
 ELFs executed under QEMU and analyzed by PATE. All work is attributed to the
 upstream verifier; the contribution here is the executable audit and evidence.
 
-## Executed result
+## Baseline execution: 2026-11-27
 
 The [preserved 2026-11-27 evidence](evidence/2026-11-27/README.md) records a
 successful build of the **standard, unmodified upstream `exe:pate`**, followed
@@ -31,6 +31,17 @@ at both optimization levels. For `q=0`, it is equivalent under both models.
 The arithmetic control is equivalent in every fixture; the XOR control differs
 in every fixture. The snapshot includes raw logs, per-case records, toolchain
 provenance, and the exact compiled fixtures with SHA-256 checksums.
+
+## Review follow-up: 2026-12-05
+
+The [review follow-up](REVIEW_FOLLOWUP.md) records the subsequent fixes to
+process cleanup, incomplete-run checkpoints, output ownership, instruction
+inspection, and CI coverage. Its [local validation record](evidence/2026-12-05-review/README.md)
+contains 55 passing tests and fresh native/PowerPC execution checks. The baseline snapshot above remains byte-for-byte
+unchanged. Its runner and build-script hashes identify the versions at commit
+`a399098d961a93c4cdb2521910264ccf2a7f5e25`; reproduce that historical snapshot
+from that commit. Rebuild fixtures with the current `build.py` before executing
+the current runner, since the manifest rejects changed build sources.
 
 ## Question and contract
 
@@ -95,8 +106,8 @@ python3 experiments/mmio-observation/run.py --pate "$pate_binary" \
 
 For a native/QEMU execution check while the Haskell build is in progress, omit
 `--pate` and choose a separate output directory. The summary explicitly records
-PATE as `not_run`. Output directories must be empty to prevent evidence from
-different runs being mixed.
+PATE as `not_run`. Output directories must be empty and are exclusively claimed
+by the runner; choose a fresh directory after either completion or interruption.
 
 ## Evidence and gates
 
@@ -115,7 +126,9 @@ different runs being mixed.
 
 The instruction checker is deliberately limited to these straight-line PPC32
 fixtures. It requires two resolved 32-bit state loads before one output store and
-a return, and rejects unknown memory operations or control flow. Complete
+a return. It allows compiler spills within one explicitly allocated stack frame
+and rejects unknown/unrelated memory addresses, unsupported instructions, or
+unexpected control flow. Complete
 disassemblies remain available for inspection. This is not a general emulator or
 an independent proof of instruction-decoder correctness.
 

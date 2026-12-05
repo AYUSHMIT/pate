@@ -2,22 +2,20 @@ name: MMIO observation audit
 
 on:
   push:
-    branches: [research/mmio-observation-audit]
-    paths:
-      - experiments/mmio-observation/**
-      - .github/workflows/mmio-observation.yml
+    branches: [master, research/upstream-284879d]
+  # Test every PR's merge result, including verifier and build input changes.
   pull_request:
-    branches: [master]
-    paths:
-      - experiments/mmio-observation/**
-      - .github/workflows/mmio-observation.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
 concurrency:
-  group: mmio-observation-${{ github.ref }}
+  group: mmio-observation-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -25,6 +23,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
+      # The default checkout ref is refs/pull/<number>/merge for pull_request.
       - uses: actions/checkout@v4
       - name: Initialize pinned submodules
         run: |

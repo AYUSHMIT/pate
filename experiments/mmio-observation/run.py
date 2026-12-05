@@ -15,6 +15,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 import reference
@@ -31,15 +32,36 @@ def sha256(path):
 
 
 def write_json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    """Replace a checkpoint only after its complete JSON has been written."""
+    path = Path(path)
+    payload = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def prepare_output(output):
-    """Never mix evidence from separate runs or overwrite an earlier run."""
+    """Exclusively claim an empty directory; retain the claim with the evidence."""
     output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise ValueError(f"Output directory is not empty: {output}; choose a new run directory")
     output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise ValueError(f"Output directory is not empty: {output}; choose a new run directory")
+    try:
+        with (output / "run-claim.json").open("x", encoding="utf-8") as stream:
+            json.dump({"pid": os.getpid(), "claimed_at_utc": datetime.now(timezone.utc).isoformat()},
+                      stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except FileExistsError as error:
+        raise ValueError(f"Output directory is already claimed: {output}; choose a new run directory") from error
 
 
 def classify_result(returncode, stdout, stderr, timed_out=False):
@@ -79,6 +101,15 @@ def classify_result(returncode, stdout, stderr, timed_out=False):
     return result
 
 
+def _kill_process_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # The group may have exited between the timeout/interrupt and this call.
+        # Its child still needs to be collected by communicate()/wait().
+        pass
+
+
 def run_process(command, timeout, cwd=REPO):
     started = time.monotonic()
     try:
@@ -91,11 +122,24 @@ def run_process(command, timeout, cwd=REPO):
                 "timed_out": False, "setup_error": True}
     timed_out = False
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        os.killpg(process.pid, signal.SIGKILL)
-        stdout, stderr = process.communicate()
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(process)
+            stdout, stderr = process.communicate()
+    except BaseException as error:
+        # Ctrl-C and unexpected communication errors must not leave a solver
+        # (or its descendants) running after the audit has stopped.
+        try:
+            _kill_process_group(process)
+            try:
+                process.communicate()
+            finally:
+                process.wait()
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+        raise
     return {"command": [str(x) for x in command], "returncode": process.returncode,
             "stdout": stdout, "stderr": stderr, "elapsed_seconds": round(time.monotonic() - started, 6),
             "timed_out": timed_out, "setup_error": False}
@@ -252,26 +296,40 @@ def main():
         parser.error(f"PATE executable unavailable: {args.pate}")
     prepare_output(output)
     summary = {"schema_version": 1, "run_status": "in_progress",
+               "current_phase": "provenance",
                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-               "upstream_commit": manifest["upstream_commit"], "checkout_commit": version(["git", "rev-parse", "HEAD"]),
-               "working_tree_changes": version(["git", "status", "--porcelain=v1"]),
-               "build_manifest_sha256": sha256(build_dir / "manifest.json"),
-               "python": sys.version, "qemu_version": version([qemu, "--version"]),
-               "reference_sha256": sha256(HERE / "reference.py"), "runner_sha256": sha256(__file__),
+               "upstream_commit": manifest["upstream_commit"],
+               "native": {"status": "pending"}, "powerpc": {"status": "pending"},
+               "pate": ({"status": "pending", "reason": "PATE results are not complete"}
+                        if args.pate else {"status": "not_run", "reason": "No --pate executable supplied"}),
                "scope": "executable ordinary-memory and explicit stateful C models; no physical-device claim"}
-    write_json(output / "reference-summary.json", reference.summarize_corpus())
-    summary["native"] = native_checks(build_dir, manifest, output)
-    summary["powerpc"] = powerpc_checks(build_dir, manifest, qemu, output)
-    summary["pate"] = ({"status": "in_progress", "reason": "PATE results are not complete"}
-                       if args.pate else {"status": "not_run", "reason": "No --pate executable supplied"})
     write_json(output / "summary.json", summary)
+    summary.update(checkout_commit=version(["git", "rev-parse", "HEAD"]),
+                   working_tree_changes=version(["git", "status", "--porcelain=v1"]),
+                   build_manifest_sha256=sha256(build_dir / "manifest.json"),
+                   python=sys.version, qemu_version=version([qemu, "--version"]),
+                   reference_sha256=sha256(HERE / "reference.py"), runner_sha256=sha256(__file__))
+    summary["current_phase"] = "reference"
+    write_json(output / "summary.json", summary)
+    write_json(output / "reference-summary.json", reference.summarize_corpus())
+    checks = [("native", native_checks, (build_dir, manifest, output)),
+              ("powerpc", powerpc_checks, (build_dir, manifest, qemu, output))]
     if args.pate:
-        summary["pate"] = pate_checks(build_dir, manifest, str(Path(pate).resolve()),
-                                      args.solver, output, args.wall_timeout)
+        checks.append(("pate", pate_checks, (build_dir, manifest, str(Path(pate).resolve()),
+                                           args.solver, output, args.wall_timeout)))
+    for name, check, arguments in checks:
+        summary["current_phase"] = name
+        summary[name] = {"status": "in_progress"}
+        write_json(output / "summary.json", summary)
+        summary[name] = {"status": "completed", **check(*arguments)}
+        write_json(output / "summary.json", summary)
+    summary["current_phase"] = "finalization"
+    write_json(output / "summary.json", summary)
     shutil.copyfile(build_dir / "manifest.json", output / "build-manifest.json")
     summary["evidence_sha256"] = {str(p.relative_to(output)): sha256(p) for p in output.rglob("*")
                                   if p.is_file() and p != output / "summary.json"}
     summary["run_status"] = "completed"
+    summary["current_phase"] = None
     write_json(output / "summary.json", summary)
     print(json.dumps(summary, indent=2))
     success = summary["native"]["failed"] == summary["powerpc"]["failed"] == 0
