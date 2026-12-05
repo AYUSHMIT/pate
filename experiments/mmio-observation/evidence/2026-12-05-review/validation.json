@@ -1,0 +1,37 @@
+{
+  "record_type": "local review-hardening validation; PATE execution is a separate hosted CI gate",
+  "checkout_commit": "a399098d961a93c4cdb2521910264ccf2a7f5e25",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "source_sha256": {
+    "experiments/mmio-observation/run.py": "15916cb568f824f42ec0c2c5328d4106fbebc2b7122af39a415e7850047cf72f",
+    "experiments/mmio-observation/build.py": "071af7a4e6cc45bab48c9c23c0170f32fa55ccadcaa9178000d7139114151b30",
+    "experiments/mmio-observation/reference.py": "505cf22b9ce7733c30ca3d6d9e0ed5bbfd91ccfc3336c68986cd5aebcca5fcbb",
+    "experiments/mmio-observation/tests/test_accesses.py": "62da3378b056452b5451240274d6c7438dd8eabf0bee060b25c6ca30589d11db",
+    "experiments/mmio-observation/tests/test_lifecycle.py": "44b8fbbaf946b03037f8ecdf4b0cc94c54a0999b74d7903867a77d382f2e877e",
+    "experiments/mmio-observation/tests/test_reference.py": "bc1fa452c9d1a91627409d6a26593f07873cbfa1a70f1dcb945b346f98f5299f",
+    "experiments/mmio-observation/tests/test_runner.py": "98156f163ce1076c25ad9427af5ca6060a8c65bbe707d99cb60dc1ecef485ed4",
+    ".github/workflows/main.yml": "28dab107afab89315e5b006f7ba677d8b1e1a135f4d0700e3b2927b622c01d55",
+    ".github/workflows/mmio-observation.yml": "a57988259ab99ecfc667d1f490c6f1fe673126d2590381cc767c0b8bce626a76"
+  },
+  "unit_tests": {
+    "command": [
+      "python3",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "experiments/mmio-observation/tests",
+      "-v"
+    ],
+    "exit_code": 0,
+    "tests": 55,
+    "log_sha256": "f553ecce9db259ef99e32b9dde8863b365620cb11e10445c8061f67174ba63aa"
+  },
+  "native_executions_passed": 4160,
+  "powerpc_executions_passed": 32,
+  "pate_status": "not_run_locally",
+  "upstream_pin": "284879d8bb3865e0f96e430995b944af2fbf21a0",
+  "archive_sha256": "179edc31361fafecfc4db9effad9938391048bb1ff0b8dcfce1c3f999b8e6da5",
+  "archive_bytes": 148560,
+  "archive_members": 155
+}
